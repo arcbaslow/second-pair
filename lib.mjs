@@ -237,7 +237,7 @@ export async function agyRun({ prompt, cwd, model, schemaFile, timeoutMin, addDi
   if (envelope.denied_actions?.length && !envelope.response) {
     return { envelope, error: `agy denied tools it needed: ${envelope.denied_actions.map((a) => a.action).join(', ')}` };
   }
-  return { envelope, result: envelope.structured_output ?? null, text: envelope.response || '' };
+  return { envelope, exitCode: r.code, timedOut: r.timedOut, result: envelope.structured_output ?? null, text: envelope.response || '' };
 }
 
 const GEMINI_REVIEW_PROMPT = (patch, base, untracked) => `You are a second-model reviewer. Another model wrote these changes. The full diff relative to commit ${base} is in the file ${patch}.

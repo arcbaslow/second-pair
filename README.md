@@ -30,7 +30,7 @@ Findings rated P0 to P2 wake Claude with the file, line and suggested fix. Claud
 
 The bundled `orchestrate` skill teaches Claude when to delegate: a multi-file change with acceptance checks that fits a one-page spec goes to Codex, a large read-only analysis can go to Gemini, and anything that needs Claude's connectors or judgment stays with Claude.
 
-`codex-task` creates a worktree on branch `agent/codex/<id>`, links `node_modules` from the main checkout, runs Codex in its `workspace-write` sandbox there and commits the result to the branch. Claude then reviews the diff, re-runs the checks and reports the branch. Merging stays your call.
+`codex-task` creates a worktree on branch `agent/codex/<id>`, links `node_modules` from the main checkout, runs Codex in its `workspace-write` sandbox there and commits the result to the branch. Claude then reviews the diff, re-runs the checks and reports the branch. A commit checkpoints the available edits even if the run is partial, blocked, failed or timed out. Check the reported status before using the branch. With `--no-commit`, both normal completion and manual finalization leave the edits in the worktree. Merging stays your call.
 
 <br clear="all">
 

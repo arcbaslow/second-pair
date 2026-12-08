@@ -73,7 +73,7 @@ async function codexTask(o) {
   const task = fs.readFileSync(o.task, 'utf8');
   fs.writeFileSync(path.join(runDir, 'task.md'), task);
   const effort = o.effort || config.codex.taskEffort;
-  const meta = { id, kind: 'codex-task', agent: 'codex', repo, worktree: wt, branch, base: baseSha, effort, warnings, started: new Date().toISOString(), status: 'running' };
+  const meta = { id, kind: 'codex-task', agent: 'codex', repo, worktree: wt, branch, base: baseSha, noCommit: !!o['no-commit'], effort, warnings, started: new Date().toISOString(), status: 'running' };
   writeJson(path.join(runDir, 'run.json'), meta);
   console.error(`orch: ${id} started in ${wt} (branch ${branch})`);
 
@@ -89,24 +89,51 @@ async function codexTask(o) {
   });
   meta.exitCode = r.code;
   meta.timedOut = r.timedOut;
-  finalizeTask(meta, { noCommit: !!o['no-commit'], stderrTail: r.stderrTail });
+  writeJson(path.join(runDir, 'run.json'), meta);
+  finalizeTask(meta, { stderrTail: r.stderrTail });
+}
+
+// The two bundled worker schemas use only objects, arrays, scalar types and enums.
+function matchesResult(value, schema) {
+  if (schema.type === 'array') return Array.isArray(value) && value.every(item => matchesResult(item, schema.items));
+  if (schema.type === 'integer') return Number.isInteger(value);
+  if (schema.type !== 'object') return typeof value === schema.type && (!schema.enum || schema.enum.includes(value));
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && schema.required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => Object.hasOwn(schema.properties, key) && matchesResult(value[key], schema.properties[key]));
+}
+
+function taskStatus(meta, result, runDir) {
+  if (meta.timedOut) return 'timeout';
+  const workerFailed = meta.exitCode !== undefined && meta.exitCode !== 0;
+  // Older Gemini runs did not record which of its three output modes was requested.
+  const legacyGemini = meta.kind === 'gemini-task' && !meta.schema;
+  if (meta.schema === 'none' || (legacyGemini && !result && fs.existsSync(path.join(runDir, 'report.md')))) {
+    return !workerFailed && (meta.exitCode === 0 || fs.existsSync(path.join(runDir, 'report.md'))) ? 'done' : 'failed';
+  }
+  const review = meta.schema === 'review' || (legacyGemini && result?.verdict !== undefined);
+  const schema = readJson(path.join(SCHEMAS, review ? 'review.schema.json' : 'task-result.schema.json'));
+  if (!matchesResult(result, schema)) return 'failed';
+  const status = review ? 'done' : result.status;
+  return status === 'done' && workerFailed ? 'failed' : status;
 }
 
 // Also run on its own (`orch finalize --id`) to recover a run whose orchestrator died after the worker finished.
-function finalizeTask(meta, { noCommit = false, stderrTail = '' } = {}) {
+function finalizeTask(meta, { stderrTail = '' } = {}) {
   const runDir = path.join(RUNS, meta.id);
   const wt = meta.worktree;
   const result = readJson(path.join(runDir, 'result.json'), null);
 
+  const noCommit = meta.noCommit === true;
   let commit = null;
-  if (git(wt, ['status', '--porcelain']) && !noCommit) {
+  if (!noCommit && git(wt, ['status', '--porcelain'])) {
     git(wt, ['add', '-A']);
     // A linked dependency dir that is not gitignored would otherwise be committed as a junction.
     for (const d of config.worktrees.linkDirs) {
       if (git(wt, ['diff', '--cached', '--name-only', '--', d], { allowFail: true })) git(wt, ['reset', '-q', '--', d]);
     }
     if (git(wt, ['diff', '--cached', '--name-only'], { allowFail: true })) {
-      const summary = (result?.summary || `changes from the ${meta.agent} run`).trim();
+      const summary = (typeof result?.summary === 'string' && result.summary.trim()) || `changes from the ${meta.agent} run`;
       git(wt, ['commit', '-q', '-m', summary.split('\n')[0].slice(0, 72), ...(summary.includes('\n') || summary.length > 72 ? ['-m', summary] : [])]);
       commit = git(wt, ['rev-parse', 'HEAD']);
     }
@@ -115,7 +142,7 @@ function finalizeTask(meta, { noCommit = false, stderrTail = '' } = {}) {
 
   Object.assign(meta, {
     finished: meta.finished || new Date().toISOString(),
-    status: meta.timedOut ? 'timeout' : meta.exitCode !== 0 && !result ? 'failed' : result?.status || 'done',
+    status: taskStatus(meta, result, runDir),
     commit: commit || meta.commit || null, diffstat,
   });
   writeJson(path.join(runDir, 'run.json'), meta);
@@ -125,7 +152,6 @@ function finalizeTask(meta, { noCommit = false, stderrTail = '' } = {}) {
 function finalize(o) {
   const meta = readJson(path.join(RUNS, String(o.id), 'run.json'));
   if (!meta?.worktree) die(`no task run ${o.id} with a worktree`);
-  if (meta.exitCode === undefined) meta.exitCode = fs.existsSync(path.join(RUNS, meta.id, 'result.json')) ? 0 : 1;
   finalizeTask(meta);
 }
 
@@ -159,7 +185,7 @@ async function geminiTask(o) {
   fs.writeFileSync(path.join(runDir, 'task.md'), task);
   for (const f of typeof o.attach === 'string' ? o.attach.split(',').filter(Boolean) : []) fs.copyFileSync(f, path.join(runDir, path.basename(f)));
   let cwd = runDir;
-  const meta = { id, kind: 'gemini-task', agent: 'gemini', started: new Date().toISOString(), status: 'running' };
+  const meta = { id, kind: 'gemini-task', schema: ['review', 'none'].includes(o.schema) ? o.schema : 'task', agent: 'gemini', started: new Date().toISOString(), status: 'running' };
   if (o.repo) {
     const repo = gitRoot(o.repo);
     if (!repo) die(`${o.repo} is not inside a git repository`);
@@ -188,7 +214,11 @@ async function geminiTask(o) {
   if (res.result) writeJson(path.join(runDir, 'result.json'), res.result);
   else if (res.text) fs.writeFileSync(path.join(runDir, 'report.md'), res.text);
   Object.assign(meta, { conversationId: res.envelope?.conversation_id, usage: res.envelope?.usage, exitCode: res.error ? 1 : 0 });
-  if (meta.worktree) return finalizeTask(meta, { stderrTail: res.error || '' });
+  if (meta.worktree) {
+    if (!res.error) Object.assign(meta, { exitCode: res.exitCode, timedOut: res.timedOut });
+    writeJson(path.join(runDir, 'run.json'), meta);
+    return finalizeTask(meta, { stderrTail: res.error || '' });
+  }
   Object.assign(meta, { finished: new Date().toISOString(), status: res.error ? 'failed' : 'done' });
   writeJson(path.join(runDir, 'run.json'), meta);
   print({ ...meta, result: res.result, text: res.result ? undefined : res.text, error: res.error || null, runDir });
